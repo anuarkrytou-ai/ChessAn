@@ -40,7 +40,7 @@ def _detect_android():
 IS_ANDROID = _detect_android()
 
 # --- Версия приложения и обновления через GitHub Releases ---
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 GITHUB_REPO_DEFAULT = "anuarkrytou-ai/ChessAn"   # CHESSAN_UPDATE_REPO=<owner>/<repo> переопределяет
 UPDATE_API_BASE_DEFAULT = "https://api.github.com"
 UPDATE_CHECK_TIMEOUT = 9.0
@@ -1681,6 +1681,60 @@ def draw_app_background(screen):
         screen.blit(BG_IMAGE, (0, 0))
     else:
         screen.fill(BG)
+
+
+# --- Новогодний снегопад на фоне (декабрь–февраль) ---------------------------
+_snow_cache = {}
+_SNOW_FLAKES = []
+
+
+def snow_season(now=None):
+    """Снегопад на фоне идёт зимой (декабрь–февраль, локальное время)."""
+    return time.localtime(now).tm_mon in (12, 1, 2)
+
+
+def _snow_flake_sprite(radius, alpha):
+    key = (radius, alpha)
+    sprite = _snow_cache.get(key)
+    if sprite is None:
+        size = radius * 2 + 2
+        c = size // 2
+        sprite = pygame.Surface((size, size), pygame.SRCALPHA)
+        pygame.draw.circle(sprite, (230, 238, 255, max(16, alpha // 3)), (c, c), radius)
+        pygame.draw.circle(sprite, (255, 255, 255, alpha), (c, c), max(1, radius - 1))
+        _snow_cache[key] = sprite
+    return sprite
+
+
+def draw_snow(screen, now=None, enabled=None):
+    """Лёгкие медленные снежинки на фоне (под доской и панелью)."""
+    if enabled is None:
+        enabled = snow_season(now)
+    if not enabled:
+        return
+    if now is None:
+        now = time.time()
+    w, h = screen.get_size()
+    if not _SNOW_FLAKES:
+        rng = random.Random(20261231)
+        for _ in range(110):
+            _SNOW_FLAKES.append((
+                rng.random(), rng.random(),          # доля ширины и фаза по высоте
+                rng.uniform(22.0, 58.0),             # скорость падения, px/с
+                rng.uniform(8.0, 26.0),              # покачивание, px
+                rng.uniform(0.0, 2 * math.pi),       # фаза покачивания
+                rng.uniform(0.6, 1.3),               # скорость покачивания
+                rng.choice((1, 1, 2, 2, 3)),         # радиус
+                rng.randint(120, 220),               # прозрачность
+            ))
+    count = max(60, min(len(_SNOW_FLAKES), int(w * h / 13000)))
+    for fx, fy, speed, sway, phase, sway_speed, radius, base_alpha in _SNOW_FLAKES[:count]:
+        y = (fy * (h + 16) + now * speed) % (h + 16) - 8
+        x = (fx * w + math.sin(now * sway_speed + phase) * sway) % (w + 8) - 4
+        alpha = base_alpha * (0.8 + 0.2 * math.sin(now * 1.4 + phase))
+        alpha = max(40, min(235, int(alpha))) // 20 * 20
+        spr = _snow_flake_sprite(radius, alpha)
+        screen.blit(spr, (int(x) - spr.get_width() // 2, int(y) - spr.get_height() // 2))
 
 
 # ======================================================================
@@ -4021,6 +4075,101 @@ def draw_mate_effect(screen, board, now, since=0.0):
     screen.blit(banner, (bx, by))
 
 
+# --- Салют в честь мата ------------------------------------------------------
+FIREWORKS_DURATION = 5.2
+_FIREWORKS_COLORS = (
+    (255, 221, 51), (255, 96, 120), (120, 220, 255), (140, 255, 160),
+    (255, 170, 80), (200, 130, 255), (235, 235, 255),
+)
+_fireworks_cache = {}
+_fireworks_layer = {"size": None, "surface": None}
+
+
+def _fireworks_bursts(seed, width, height):
+    """Залпы салюта: детерминированный набор по seed (кэшируется)."""
+    key = (seed, width, height)
+    bursts = _fireworks_cache.get(key)
+    if bursts is not None:
+        return bursts
+    rng = random.Random(7919 * (int(seed) + 1) + width * 3 + height)
+    bursts = []
+    for i in range(9):
+        t0 = 0.15 + i * 0.34 + rng.uniform(0.0, 0.1)
+        cx = rng.uniform(width * 0.10, width * 0.90)
+        cy = rng.uniform(height * 0.12, height * 0.58)
+        color = _FIREWORKS_COLORS[i % len(_FIREWORKS_COLORS)]
+        accent = _FIREWORKS_COLORS[(i * 3 + 2) % len(_FIREWORKS_COLORS)]
+        parts = []
+        for k in range(24):
+            angle = 2 * math.pi * k / 24 + rng.uniform(-0.14, 0.14)
+            speed = rng.uniform(85.0, 300.0)
+            parts.append((
+                math.cos(angle) * speed, math.sin(angle) * speed,
+                rng.uniform(0.95, 1.55),         # время жизни, с
+                rng.uniform(1.5, 3.4),           # размер, px
+                rng.random() < 0.32,             # акцентный цвет
+            ))
+        bursts.append((t0, cx, cy, color, accent, parts))
+    if len(_fireworks_cache) > 4:
+        _fireworks_cache.clear()
+    _fireworks_cache[key] = bursts
+    return bursts
+
+
+def draw_fireworks(screen, since, seed=0):
+    """Разноцветный салют поверх окна после мата (первые FIREWORKS_DURATION секунд)."""
+    if since < 0.0 or since > FIREWORKS_DURATION:
+        return
+    w, h = screen.get_size()
+    bursts = _fireworks_bursts(seed, w, h)
+    if since > bursts[-1][0] + 1.8:
+        return
+    if _fireworks_layer["size"] != (w, h):
+        _fireworks_layer["surface"] = pygame.Surface((w, h), pygame.SRCALPHA)
+        _fireworks_layer["size"] = (w, h)
+    layer = _fireworks_layer["surface"]
+    layer.fill((0, 0, 0, 0))
+    drawn = False
+    for t0, cx, cy, color, accent, parts in bursts:
+        t = since - t0
+        if t < 0.0:
+            continue
+        if t < 0.16:
+            # короткая белая вспышка в момент раскрытия залпа
+            k = 1.0 - t / 0.16
+            pygame.draw.circle(layer, (255, 255, 255, int(140 * k)),
+                               (int(cx), int(cy)), int(10 + 30 * (1.0 - k)))
+            drawn = True
+        if t > 1.75:
+            continue
+        d = (1.0 - math.exp(-2.1 * t)) / 2.1
+        t_prev = max(0.0, t - 0.055)
+        d_prev = (1.0 - math.exp(-2.1 * t_prev)) / 2.1
+        for vx, vy, life, size, is_accent in parts:
+            if t >= life:
+                continue
+            k = 1.0 - t / life
+            alpha = int(255 * (k ** 1.35))
+            col = accent if is_accent else color
+            x = cx + vx * d
+            y = cy + vy * d + 58.0 * t * t
+            px = cx + vx * d_prev
+            py = cy + vy * d_prev + 58.0 * t_prev * t_prev
+            r = max(1, int(round(size * (0.55 + 0.6 * k))))
+            # искра: дымчатый ореол, след и яркое ядро
+            pygame.draw.circle(layer, (col[0], col[1], col[2], max(8, alpha // 5)),
+                               (int(x), int(y)), r * 3)
+            if t > 0.02:
+                pygame.draw.line(layer, (col[0], col[1], col[2], alpha // 3),
+                                 (int(px), int(py)), (int(x), int(y)), max(1, r))
+            pygame.draw.circle(layer, (col[0], col[1], col[2], max(16, alpha // 2)),
+                               (int(x), int(y)), r * 2)
+            pygame.draw.circle(layer, (255, 255, 255, alpha), (int(x), int(y)), max(1, r - 1))
+            drawn = True
+    if drawn:
+        screen.blit(layer, (0, 0))
+
+
 def draw_pieces(screen, board, hide=None):
     if hide is None:
         hidden = ()
@@ -5563,6 +5712,7 @@ def editor_validation_error(eb):
 def draw_editor_screen(screen, editor, now, mouse_pos):
     """Полноэкранный редактор доски: доска с расставляемыми фигурами + панель."""
     draw_app_background(screen)
+    draw_snow(screen, now)
     draw_board_base(screen)
     eb = editor["board"]
     # подсветка клетки под курсором
@@ -6498,6 +6648,7 @@ def guess_layout():
 def draw_guess_screen(screen, guess, now, mouse_pos):
     """Экран «Угадай Эло»: партия на доске + панель с ником, аватаркой и ответом."""
     draw_app_background(screen)
+    draw_snow(screen, now)
     draw_board_base(screen)
     L = guess_layout()
     status = guess.get("status", "loading")
@@ -9697,6 +9848,7 @@ def main():
 
         # --- Отрисовка ---
         draw_app_background(screen)
+        draw_snow(screen, now)
         draw_board_base(screen)
         draw_eval_bar(screen, shown_eval)
         live_selected = selected if (is_live or train is not None) else None
@@ -9759,6 +9911,9 @@ def main():
                 surf = piece_surface(piece)
                 follow = (drag_pos[0] + drag_offset[0], drag_pos[1] + drag_offset[1])
                 screen.blit(surf, surf.get_rect(center=follow))
+        # Салют в честь мата — поверх доски и панели, но под окнами и баннерами
+        if shown_board.is_checkmate():
+            draw_fireworks(screen, mate_since, shown_ply)
         # Баннер-уведомление о доступном обновлении поверх доски (под оверлеями)
         if update_banner_shown():
             draw_update_banner(screen, update_state, mouse_pos)
