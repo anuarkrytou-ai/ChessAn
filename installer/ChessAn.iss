@@ -2,7 +2,7 @@
 ; Build: ISCC.exe installer\ChessAn.iss  (Inno Setup 6.3+)
 
 #define MyAppName "ChessAn"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "ChessAn"
 #define MyAppExeName "ChessAn.exe"
 #define MyAppId "{{2CE7AD40-D8F1-4ADA-A3A5-D347F2595B0B}"
@@ -13,7 +13,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=1.2.0.0
+VersionInfoVersion=1.3.0.0
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}
 VersionInfoDescription=ChessAn Setup
