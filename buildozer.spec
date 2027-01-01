@@ -11,7 +11,7 @@ source.include_exts = py,png,jpg,jpeg,ttf,ico,pem,txt,wav
 source.exclude_dirs = .buildozer,bin,build,dist,installer,stockfish,lib,p4a-recipes,__pycache__,chess/__pycache__
 source.exclude_patterns = *.pyc,*.pyo,snake.py,install_stockfish.py,_probe3.py,README.md,LICENSE*
 
-version = 1.2.0
+version = 1.3.0
 requirements = python3,pygame-ce,android
 
 orientation = landscape
@@ -31,7 +31,7 @@ android.ndk_api = 24
 android.accept_sdk_license = True
 android.allow_backup = False
 android.release_artifact = apk
-android.version_code = 3
+android.version_code = 4
 # INTERNET — «Угадай Эло» и проверка обновлений на GitHub; REQUEST_INSTALL_PACKAGES — установка APK обновления.
 android.permissions = INTERNET, REQUEST_INSTALL_PACKAGES
 # Официальный Stockfish 19 для Android ARM64 кладётся в lib/arm64-v8a APK.
