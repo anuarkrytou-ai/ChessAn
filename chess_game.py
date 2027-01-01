@@ -40,7 +40,7 @@ def _detect_android():
 IS_ANDROID = _detect_android()
 
 # --- Версия приложения и обновления через GitHub Releases ---
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 GITHUB_REPO_DEFAULT = "anuarkrytou-ai/ChessAn"   # CHESSAN_UPDATE_REPO=<owner>/<repo> переопределяет
 UPDATE_API_BASE_DEFAULT = "https://api.github.com"
 UPDATE_CHECK_TIMEOUT = 9.0
@@ -2907,7 +2907,12 @@ class EnginePlayer:
 
     def __init__(self, path, skill, movetime=0.6, threads=None, hash_mb=None):
         self.path = path
-        self.engine = chess.engine.SimpleEngine.popen_uci(path)
+        engine_kwargs = {}
+        if sys.platform == "win32":
+            # Оконный ChessAn.exe без консоли: без CREATE_NO_WINDOW Stockfish
+            # открывает собственное чёрное окно терминала.
+            engine_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+        self.engine = chess.engine.SimpleEngine.popen_uci(path, **engine_kwargs)
         self.movetime = movetime
         self.skill = max(0, min(20, int(skill)))
         # Ресурсы движка (для Stockfish и других UCI-движков с опциями Threads/Hash):
@@ -2916,7 +2921,7 @@ class EnginePlayer:
         self.hash_mb = hash_mb
         # Время анализа позиции: больше времени — точнее оценка ходов
         # (переопределяется переменной окружения CHESSAN_EVAL_TIME).
-        self.eval_time = float(os.environ.get("CHESSAN_EVAL_TIME", "0.35"))
+        self.eval_time = float(os.environ.get("CHESSAN_EVAL_TIME", "0.6"))
         self.eval_counter = 0
         self.eval_results = queue.Queue()
         self.requests = queue.Queue()
@@ -6327,6 +6332,8 @@ def draw_bots_overlay(screen, state, mouse_pos, now=0.0):
 
 CHESSCOM_API = "https://api.chess.com/pub"
 CHESSCOM_UA = "ChessAn/1.0 (desktop chess app; Guess-the-Elo mode)"
+GUESS_AUTOPLAY_STEP = 0.45      # пауза между ходами в автопрокрутке, сек
+GUESS_AUTOPLAY_END_PAUSE = 1.5  # пауза в конце партии перед повтором, сек
 GUESS_PLAYERS = (
     "hikaru", "gothamchess", "annacramling", "erik", "chessbrah",
     "magnuscarlsen", "rookie", "thechessnerd", "gmcanty",
@@ -6492,6 +6499,9 @@ def new_guess_state():
         "time_label": "", "moves": [], "boards": [], "ply": 0,
         "autoplay": False, "last_step": 0.0, "answer": "", "result": None,
         "avatar": None, "data": None,
+        "sans": [], "stack_board": None, "start_fen": None,
+        "eval_history": [], "move_quality": [], "eval_meta": {},
+        "eval_wait": None, "eval_broken": False, "eval_enabled": False,
     }
 
 
@@ -6514,6 +6524,12 @@ def apply_guess_data(guess, data):
     if len(moves) < 6:
         raise ValueError("Слишком короткая партия — попробуй ещё раз")
     avatar = avatar_surface(data.get("avatar_bytes"), 128)
+    sans = [boards[i].san(mv) for i, mv in enumerate(moves)]
+    qualities = [None] * len(moves)
+    for i, mv in enumerate(moves):
+        if is_book_move(moves[:i], mv):
+            qualities[i] = "book"
+    start_fen = start.fen() if start.fen() != chess.STARTING_FEN else None
     guess.update({
         "status": "ready",
         "error": "",
@@ -6529,6 +6545,15 @@ def apply_guess_data(guess, data):
         "time_label": data.get("time_label") or "",
         "moves": moves,
         "boards": boards,
+        "sans": sans,
+        "stack_board": probe,
+        "start_fen": start_fen,
+        "eval_history": [None] * len(boards),
+        "move_quality": qualities,
+        "eval_meta": {},
+        "eval_wait": None,
+        "eval_broken": False,
+        "eval_enabled": False,
         "ply": 0,
         "autoplay": True,
         "last_step": time.time(),
@@ -6537,6 +6562,36 @@ def apply_guess_data(guess, data):
         "avatar": avatar,
     })
     return guess
+
+
+def classify_guess_ply(guess, ply):
+    """Оценивает качество хода ply (1..N) в партии «Угадай Эло» по готовым оценкам."""
+    moves = guess.get("moves") or []
+    qualities = guess.get("move_quality")
+    ev = guess.get("eval_history") or []
+    if not isinstance(qualities, list) or not (1 <= ply <= len(moves)) or ply > len(qualities):
+        return
+    if ply - 1 >= len(ev) or ply >= len(ev):
+        return
+    prev_cp, cur_cp = ev[ply - 1], ev[ply]
+    meta = (guess.get("eval_meta") or {}).get(ply - 1)
+    if prev_cp is None or cur_cp is None or meta is None:
+        return
+    move = moves[ply - 1]
+    stack_board = guess.get("stack_board")
+    sacrifice = bool(
+        stack_board is not None
+        and is_sacrifice_move(stack_board, ply, guess.get("start_fen"))
+    )
+    q = classify_move_full(
+        prev_cp, cur_cp, ply % 2 == 1,
+        is_book=is_book_move(moves[:ply - 1], move),
+        is_best=(meta.get("best") == move.uci()),
+        gap=meta.get("gap"),
+        sacrifice=sacrifice,
+    )
+    if q is not None:
+        qualities[ply - 1] = q
 
 
 def guess_check_answer(guess):
@@ -6558,7 +6613,6 @@ def guess_check_answer(guess):
     }
     guess["status"] = "answered"
     guess["note"] = ""
-    guess["autoplay"] = False
     return guess["result"]
 
 
@@ -6663,17 +6717,30 @@ def draw_guess_screen(screen, guess, now, mouse_pos):
     cw = PANEL_W - 32
     right = x + cw
 
-    # --- доска с текущей позицией партии ---
+    # --- доска с текущей позицией партии и её оценкой ---
     boards = guess.get("boards") or []
     ply = 0
+    shown_eval = None
+    last_move = None
+    shown_quality = None
     if boards:
         ply = max(0, min(int(guess.get("ply", 0)), len(boards) - 1))
+        ev = guess.get("eval_history") or []
+        if 0 <= ply < len(ev):
+            shown_eval = ev[ply]
         if ply > 0:
-            mv = guess["moves"][ply - 1]
-            for sq in (mv.from_square, mv.to_square):
+            last_move = guess["moves"][ply - 1]
+            quals = guess.get("move_quality") or []
+            if ply - 1 < len(quals):
+                shown_quality = quals[ply - 1]
+    draw_eval_bar(screen, shown_eval)
+    if boards:
+        if last_move is not None:
+            for sq in (last_move.from_square, last_move.to_square):
                 pygame.draw.rect(screen, LAST, square_rect(sq))
         draw_pieces(screen, boards[ply])
     draw_coords(screen)
+    draw_move_badge(screen, last_move, shown_quality)
     if not boards:
         dots = "." * (1 + int(now * 2) % 3)
         if status == "error":
@@ -6696,8 +6763,33 @@ def draw_guess_screen(screen, guess, now, mouse_pos):
         top_txt = " · ".join(parts)
     else:
         top_txt = "Угадай Эло — партия с chess.com"
-    ts = text_surf(f_tiny, fit_text(f_tiny, top_txt, top.width - 24), True, (176, 180, 204))
-    screen.blit(ts, (top.x + 12, top.centery - ts.get_height() // 2))
+    move_txt, move_col = "", (176, 180, 204)
+    if boards and ply > 0:
+        sans = guess.get("sans") or []
+        if ply - 1 < len(sans):
+            san = sans[ply - 1]
+        else:
+            san = boards[ply - 1].san(guess["moves"][ply - 1])
+        move_no = (ply + 1) // 2
+        prefix = f"{move_no}. " if ply % 2 == 1 else f"{move_no}… "
+        move_txt = prefix + display_san(san)
+        q_info = QUALITY_INFO.get(shown_quality)
+        if q_info is not None:
+            move_txt += " · " + q_info["label"]
+            move_col = q_info["color"]
+        elif guess.get("eval_enabled"):
+            move_txt += " · анализ…"
+            move_col = (130, 200, 255)
+        else:
+            move_txt += " · без оценки"
+            move_col = (128, 130, 152)
+    right_surf = text_surf(f_tiny, move_txt, True, move_col) if move_txt else None
+    avail_w = top.width - 24 - (right_surf.get_width() + 14 if right_surf is not None else 0)
+    ts = text_surf(f_tiny, fit_text(f_tiny, top_txt, max(40, avail_w)), True, (176, 180, 204))
+    if ts is not None:
+        screen.blit(ts, (top.x + 12, top.centery - ts.get_height() // 2))
+    if right_surf is not None:
+        screen.blit(right_surf, (top.right - 12 - right_surf.get_width(), top.centery - right_surf.get_height() // 2))
 
     # --- кнопки перелистывания партии под доской ---
     can_nav = bool(boards)
@@ -6825,7 +6917,7 @@ def draw_guess_screen(screen, guess, now, mouse_pos):
         draw_button(screen, L["next"], "Другая партия (N)", BTN, L["next"].collidepoint(mouse_pos), f_chip, align="center")
         draw_button(screen, L["exit"], "Выход (Esc)", BTN, L["exit"].collidepoint(mouse_pos), f_chip, align="center")
         hints = ("Кнопки под доской листают ходы · цифры справа — ответ" if IS_ANDROID
-                 else "← → ходы · Пробел — авто · Enter — ответ · G — выход")
+                 else "← → ходы · Пробел — пауза/авто · Enter — ответ · G — выход")
         hs = text_surf(f_tiny, fit_text(f_tiny, hints, cw), True, (128, 128, 148))
         screen.blit(hs, (x, 694))
     elif status == "error":
@@ -8048,6 +8140,11 @@ def main():
             return
         guess = None
         FLIPPED = guess_prev_flipped
+        if engine is not None:
+            # Догружаем оценки основной партии, приостановленные на время режима
+            for p in range(len(eval_history)):
+                if eval_history[p] is None:
+                    request_eval(p)
 
     def start_guess_fetch():
         nonlocal guess_token
@@ -8063,6 +8160,15 @@ def main():
         guess["answer"] = ""
         guess["boards"] = []
         guess["moves"] = []
+        guess["sans"] = []
+        guess["stack_board"] = None
+        guess["start_fen"] = None
+        guess["eval_history"] = []
+        guess["move_quality"] = []
+        guess["eval_meta"] = {}
+        guess["eval_wait"] = None
+        guess["eval_broken"] = False
+        guess["eval_enabled"] = False
         guess["ply"] = 0
         guess["autoplay"] = False
         guess["avatar"] = None
@@ -8093,6 +8199,7 @@ def main():
         drag_from = None
         drag_moved = False
         pending_promotion = None
+        pending_evals.clear()
         start_guess_fetch()
 
     def update_guess(now):
@@ -8119,14 +8226,87 @@ def main():
                 continue
             FLIPPED = guess.get("target_side") == "black"
             guess["last_step"] = now
-        if guess.get("status") in ("ready", "answered") and guess.get("autoplay"):
-            boards = guess.get("boards") or []
-            if guess.get("ply", 0) < len(boards) - 1:
-                if now - guess.get("last_step", 0.0) >= 0.45:
-                    guess["ply"] = guess.get("ply", 0) + 1
+        boards = guess.get("boards") or []
+        if not boards:
+            guess["eval_enabled"] = False
+            return
+        # --- Оценка позиций и качество ходов партии (Stockfish в фоне) ---
+        guess["eval_enabled"] = engine is not None and not guess.get("eval_broken")
+        if engine is not None:
+            ev = guess.get("eval_history")
+            if not isinstance(ev, list) or len(ev) != len(boards):
+                ev = [None] * len(boards)
+                guess["eval_history"] = ev
+                guess["move_quality"] = [None] * max(0, len(boards) - 1)
+                guess["eval_meta"] = {}
+                guess["eval_wait"] = None
+                guess["eval_broken"] = False
+            meta_all = guess["eval_meta"]
+            wait = guess.get("eval_wait")
+            for req_id, payload, err in engine.poll_eval():
+                if wait is None or req_id != wait[0]:
+                    continue
+                target_ply = wait[1]
+                guess["eval_wait"] = None
+                wait = None
+                if err is not None or payload is None:
+                    guess["eval_broken"] = True
+                    continue
+                cp = score_to_cp(payload.get("score"))
+                if cp is None or not (0 <= target_ply < len(ev)):
+                    guess["eval_broken"] = True
+                    continue
+                ev[target_ply] = cp
+                gap = None
+                second = payload.get("second")
+                if second is not None:
+                    second_cp = score_to_cp(second)
+                    if second_cp is not None:
+                        gap = (cp - second_cp) if target_ply % 2 == 0 else (second_cp - cp)
+                        gap = max(0.0, gap)
+                meta_all[target_ply] = {
+                    "best": payload.get("best"), "gap": gap,
+                    "lines": payload.get("lines") or [],
+                }
+                classify_guess_ply(guess, target_ply)
+                classify_guess_ply(guess, target_ply + 1)
+                cur_ply = max(0, min(int(guess.get("ply", 0)), len(boards) - 1))
+                if target_ply == cur_ply:
+                    # Оценка показанной позиции готова — отсчитываем паузу от неё
                     guess["last_step"] = now
-            else:
-                guess["autoplay"] = False
+        cur_ply = max(0, min(int(guess.get("ply", 0)), len(boards) - 1))
+        if engine is not None and not guess.get("eval_broken") and guess.get("eval_wait") is None:
+            ev = guess.get("eval_history") or []
+            target = None
+            for cand in (cur_ply, cur_ply - 1, cur_ply + 1):
+                if 0 <= cand < len(ev) and ev[cand] is None:
+                    target = cand
+                    break
+            if target is not None:
+                req_id = engine.request_eval(boards[target])
+                guess["eval_wait"] = (req_id, target)
+        # --- Автопрокрутка: включена по умолчанию, ждёт оценку позиции ---
+        if guess.get("autoplay") and guess.get("status") in ("ready", "answered"):
+            ev = guess.get("eval_history") or []
+            ev_ready = (
+                engine is None or guess.get("eval_broken")
+                or (0 <= cur_ply < len(ev) and ev[cur_ply] is not None)
+            )
+            last_step = guess.get("last_step", 0.0)
+            if cur_ply >= len(boards) - 1:
+                if ev_ready and now - last_step >= GUESS_AUTOPLAY_END_PAUSE:
+                    guess["ply"] = 0
+                    guess["last_step"] = now
+            elif ev_ready and now - last_step >= GUESS_AUTOPLAY_STEP:
+                guess["ply"] = cur_ply + 1
+                guess["last_step"] = now
+
+    def guess_nav(ply):
+        boards = guess.get("boards") or []
+        if not boards:
+            return
+        guess["ply"] = max(0, min(int(ply), len(boards) - 1))
+        guess["last_step"] = time.time()
 
     def guess_handle_event(event):
         nonlocal guess
@@ -8153,11 +8333,9 @@ def main():
                         guess["answer"] = guess.get("answer", "") + uni
                         guess["note"] = ""
                 elif key == pygame.K_LEFT:
-                    guess["ply"] = max(0, guess.get("ply", 0) - 1)
-                    guess["autoplay"] = False
+                    guess_nav(guess.get("ply", 0) - 1)
                 elif key == pygame.K_RIGHT:
-                    guess["ply"] = min(len(guess.get("boards") or []) - 1, guess.get("ply", 0) + 1)
-                    guess["autoplay"] = False
+                    guess_nav(guess.get("ply", 0) + 1)
                 elif key == pygame.K_SPACE:
                     guess["autoplay"] = not guess.get("autoplay")
                     guess["last_step"] = time.time()
@@ -8194,18 +8372,15 @@ def main():
                     start_guess_fetch()
                 return
             if status in ("ready", "answered"):
+                boards = guess.get("boards") or []
                 if L["prev"].collidepoint(pos):
-                    guess["ply"] = max(0, guess.get("ply", 0) - 1)
-                    guess["autoplay"] = False
+                    guess_nav(guess.get("ply", 0) - 1)
                 elif L["next_move"].collidepoint(pos):
-                    guess["ply"] = min(len(guess.get("boards") or []) - 1, guess.get("ply", 0) + 1)
-                    guess["autoplay"] = False
+                    guess_nav(guess.get("ply", 0) + 1)
                 elif L["first"].collidepoint(pos):
-                    guess["ply"] = 0
-                    guess["autoplay"] = False
+                    guess_nav(0)
                 elif L["last"].collidepoint(pos):
-                    guess["ply"] = max(0, len(guess.get("boards") or []) - 1)
-                    guess["autoplay"] = False
+                    guess_nav(max(0, len(boards) - 1))
                 elif L["play"].collidepoint(pos):
                     guess["autoplay"] = not guess.get("autoplay")
                     guess["last_step"] = time.time()
